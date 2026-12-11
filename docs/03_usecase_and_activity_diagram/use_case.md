@@ -1,11 +1,8 @@
-# BONGUS
-
-## Overview
+# 1. Overview Sistem
 
 BONGUS adalah aplikasi pengelolaan kasbon untuk Toko Bagus Jaya. Pemilik toko dapat mencatat kasbon, pembayaran, dan jatuh tempo pelanggan. Pelanggan dapat memantau hutang, sisa hutang, dan riwayat transaksi, serta mengajukan perpanjangan jatuh tempo.
----
 
-## Use Case
+# 2. Use Case Table
 
 | ID | Nama | Actor | Requirement | Step | Wrong Input / Alternatif | Hasil |
 |---|---|---|---|---|---|---|
