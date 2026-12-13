@@ -1,130 +1,211 @@
-from storage import load_data, format_rupiah, format_date_display, pause
-from debts import sync_all_debt_statuses
+from decimal import Decimal
+from mysql.connector import Error
+from database import get_connection, format_rupiah, format_date_display
+from debts import check_debt_status
 
 
-def get_admin_summary() -> dict:
-    data = sync_all_debt_statuses(load_data())
-    total_customers = len(data["customers"])
-    total_receivables = sum(d["remaining_debt"] for d in data["debts"])
-    unpaid_debts = sum(1 for d in data["debts"] if d["remaining_debt"] > 0)
-    overdue_customers = len(
-        {d["customer_id"] for d in data["debts"] if d["status"] == "Terlambat"}
-    )
-    return {
-        "total_customers": total_customers,
-        "total_receivables": total_receivables,
-        "unpaid_debts": unpaid_debts,
-        "overdue_customers": overdue_customers,
-    }
+def show_admin_dashboard_summary():
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
 
+        cursor.execute("SELECT COUNT(*) AS total FROM pelanggan")
+        total_customers = cursor.fetchone()["total"]
 
-def get_customer_summary(customer_id: int) -> dict:
-    data = sync_all_debt_statuses(load_data())
-    cust = next((c for c in data["customers"] if c["customer_id"] == customer_id), None)
-    name = cust["name"] if cust else "Customer"
-    cust_debts = [d for d in data["debts"] if d["customer_id"] == customer_id]
-
-    total_debt = sum(d["total_debt"] for d in cust_debts)
-    paid_amount = sum(d["paid_amount"] for d in cust_debts)
-    remaining_debt = sum(d["remaining_debt"] for d in cust_debts)
-
-    active_debts = [d for d in cust_debts if d["remaining_debt"] > 0]
-    if active_debts:
-        nearest_debt = min(active_debts, key=lambda x: x["due_date"])
-        due_date = format_date_display(nearest_debt["due_date"])
-        status = (
-            "Terlambat"
-            if any(d["status"] == "Terlambat" for d in active_debts)
-            else "Belum Lunas"
+        cursor.execute(
+            """
+            SELECT k.id_kasbon, k.id_pelanggan, k.tanggal_jatuh_tempo,
+                   (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang
+            FROM kasbon k
+            LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+            GROUP BY k.id_kasbon, k.id_pelanggan, k.jumlah_kasbon, k.tanggal_jatuh_tempo
+            """
         )
-    else:
-        due_date = "-"
-        status = "Lunas" if cust_debts else "-"
+        debts = cursor.fetchall()
+        cursor.close()
+        conn.close()
 
-    return {
-        "name": name,
-        "total_debt": total_debt,
-        "paid_amount": paid_amount,
-        "remaining_debt": remaining_debt,
-        "due_date": due_date,
-        "status": status,
-    }
+        total_receivables = Decimal("0")
+        unpaid_debts = 0
+        overdue_customers = set()
 
-
-def show_history(customer_id: int | None = None):
-    data = sync_all_debt_statuses(load_data())
-    print("\n========================================")
-    print("          TRANSACTION HISTORY")
-    print("========================================")
-
-    debts = (
-        [d for d in data["debts"] if d["customer_id"] == customer_id]
-        if customer_id is not None
-        else data["debts"]
-    )
-    debt_ids = {d["debt_id"] for d in debts}
-    payments = [p for p in data["payments"] if p["debt_id"] in debt_ids]
-
-    print("\n[1] Riwayat Kasbon:")
-    if not debts:
-        print("  Tidak ada transaksi kasbon.")
-    else:
         for d in debts:
-            cust = next((c for c in data["customers"] if c["customer_id"] == d["customer_id"]), None)
-            cname = cust["name"] if cust else "Unknown"
-            print(
-                f"  - Debt #{d['debt_id']} ({cname}): {format_rupiah(d['total_debt'])} | "
-                f"Sisa: {format_rupiah(d['remaining_debt'])} | Jatuh Tempo: {format_date_display(d['due_date'])} [{d['status']}]"
+            sisa = Decimal(str(d["sisa_hutang"]))
+            if sisa > 0:
+                total_receivables += sisa
+                unpaid_debts += 1
+                if check_debt_status(sisa, d["tanggal_jatuh_tempo"]) == "Terlambat":
+                    overdue_customers.add(d["id_pelanggan"])
+
+        print(f"Total Customers       : {total_customers}")
+        print(f"Total Receivables     : {format_rupiah(total_receivables)}")
+        print(f"Unpaid Debts          : {unpaid_debts}")
+        print(f"Overdue Customers     : {len(overdue_customers)}")
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
+
+
+def show_customer_dashboard_summary(id_pelanggan: int, nama_pelanggan: str):
+    print(f"Welcome, {nama_pelanggan}!\n")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT k.id_kasbon, k.jumlah_kasbon,
+                   COALESCE(SUM(pb.jumlah_pembayaran), 0) AS total_bayar,
+                   (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang,
+                   k.tanggal_jatuh_tempo
+            FROM kasbon k
+            LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+            WHERE k.id_pelanggan = %s
+            GROUP BY k.id_kasbon, k.jumlah_kasbon, k.tanggal_jatuh_tempo
+            ORDER BY k.id_kasbon ASC
+            """,
+            (id_pelanggan,),
+        )
+        debts = cursor.fetchall()
+        cursor.close()
+        conn.close()
+
+        total_debt = sum(Decimal(str(d["jumlah_kasbon"])) for d in debts)
+        paid_amount = sum(Decimal(str(d["total_bayar"])) for d in debts)
+        remaining_debt = sum(Decimal(str(d["sisa_hutang"])) for d in debts)
+
+        active_debts = [d for d in debts if Decimal(str(d["sisa_hutang"])) > 0]
+        if not debts:
+            due_display = "-"
+            status_display = "Lunas"
+        elif not active_debts:
+            due_display = "-"
+            status_display = "Lunas"
+        else:
+            nearest = min(active_debts, key=lambda x: x["tanggal_jatuh_tempo"])
+            due_display = format_date_display(nearest["tanggal_jatuh_tempo"])
+            has_overdue = any(
+                check_debt_status(d["sisa_hutang"], d["tanggal_jatuh_tempo"]) == "Terlambat"
+                for d in active_debts
+            )
+            status_display = "Terlambat" if has_overdue else "Belum Lunas"
+
+        print(f"Total Debt       : {format_rupiah(total_debt)}")
+        print(f"Paid Amount      : {format_rupiah(paid_amount)}")
+        print(f"Remaining Debt   : {format_rupiah(remaining_debt)}")
+        print(f"Due Date         : {due_display}")
+        print(f"Debt Status      : {status_display}")
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
+
+
+def show_history(id_pelanggan: int | None = None):
+    print("\n--- TRANSACTION HISTORY ---")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        if id_pelanggan is None:
+            cursor.execute(
+                """
+                SELECT 'KASBON' AS tipe, k.id_kasbon AS ref_id, p.nama_pelanggan,
+                       k.jumlah_kasbon AS nominal, k.tanggal_kasbon AS tanggal
+                FROM kasbon k
+                JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+                UNION ALL
+                SELECT 'PEMBAYARAN' AS tipe, pb.id_pembayaran AS ref_id, p.nama_pelanggan,
+                       pb.jumlah_pembayaran AS nominal, pb.tanggal_pembayaran AS tanggal
+                FROM pembayaran pb
+                JOIN kasbon k ON pb.id_kasbon = k.id_kasbon
+                JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+                ORDER BY tanggal ASC, ref_id ASC
+                """
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT 'KASBON' AS tipe, k.id_kasbon AS ref_id, p.nama_pelanggan,
+                       k.jumlah_kasbon AS nominal, k.tanggal_kasbon AS tanggal
+                FROM kasbon k
+                JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+                WHERE k.id_pelanggan = %s
+                UNION ALL
+                SELECT 'PEMBAYARAN' AS tipe, pb.id_pembayaran AS ref_id, p.nama_pelanggan,
+                       pb.jumlah_pembayaran AS nominal, pb.tanggal_pembayaran AS tanggal
+                FROM pembayaran pb
+                JOIN kasbon k ON pb.id_kasbon = k.id_kasbon
+                JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+                WHERE k.id_pelanggan = %s
+                ORDER BY tanggal ASC, ref_id ASC
+                """,
+                (id_pelanggan, id_pelanggan),
             )
 
-    print("\n[2] Riwayat Pembayaran:")
-    if not payments:
-        print("  Tidak ada transaksi pembayaran.")
-    else:
-        for p in payments:
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+
+        if not rows:
+            print("Belum ada riwayat transaksi.")
+            return
+
+        print(f"{'Date':<12} | {'Type':<12} | {'Customer':<18} | {'Amount'}")
+        print("-" * 62)
+        for r in rows:
             print(
-                f"  - Payment #{p['payment_id']} (Debt #{p['debt_id']}): {format_rupiah(p['amount'])} "
-                f"pada {format_date_display(p['payment_date'])}"
+                f"{format_date_display(r['tanggal']):<12} | {r['tipe']:<12} | "
+                f"{r['nama_pelanggan']:<18} | {format_rupiah(r['nominal'])}"
             )
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
 
 
 def generate_report():
-    data = sync_all_debt_statuses(load_data())
-    while True:
-        print("\n========================================")
-        print("             DEBT REPORTS")
-        print("========================================")
-        print("1. All Receivables Report")
-        print("2. Filter by Status (Belum Lunas / Terlambat / Lunas)")
-        print("0. Back")
-        print("----------------------------------------")
-        choice = input("Select Menu: ").strip()
+    print("\n========================================")
+    print("             DEBT REPORTS")
+    print("========================================")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT p.id_pelanggan, p.nama_pelanggan, p.nomor_hp,
+                   COALESCE(SUM(k.jumlah_kasbon), 0) AS total_kasbon,
+                   COALESCE(SUM(pb_sum.total_bayar), 0) AS total_bayar,
+                   (COALESCE(SUM(k.jumlah_kasbon), 0) - COALESCE(SUM(pb_sum.total_bayar), 0)) AS sisa_hutang
+            FROM pelanggan p
+            LEFT JOIN kasbon k ON p.id_pelanggan = k.id_pelanggan
+            LEFT JOIN (
+                SELECT id_kasbon, SUM(jumlah_pembayaran) AS total_bayar
+                FROM pembayaran
+                GROUP BY id_kasbon
+            ) pb_sum ON k.id_kasbon = pb_sum.id_kasbon
+            GROUP BY p.id_pelanggan, p.nama_pelanggan, p.nomor_hp
+            ORDER BY sisa_hutang DESC, p.id_pelanggan ASC
+            """
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
 
-        if choice == "0":
-            break
-        elif choice == "1":
-            filtered = data["debts"]
-        elif choice == "2":
-            status_filter = input("Enter Status (Belum Lunas / Terlambat / Lunas): ").strip()
-            filtered = [d for d in data["debts"] if d["status"].lower() == status_filter.lower()]
-        else:
-            print("[ERROR] Menu selection is not valid.")
-            continue
+        if not rows:
+            print("Belum ada data pelanggan untuk dilaporkan.")
+            return
 
-        print("\n--- RECEIVABLES REPORT ---")
-        if not filtered:
-            print("Data tidak ditemukan.")
-        else:
-            total = sum(d["remaining_debt"] for d in filtered)
-            for d in filtered:
-                cust = next(
-                    (c for c in data["customers"] if c["customer_id"] == d["customer_id"]), None
-                )
-                cname = cust["name"] if cust else "Unknown"
-                print(
-                    f"Debt #{d['debt_id']} | {cname:<15} | Total: {format_rupiah(d['total_debt'])} | "
-                    f"Sisa: {format_rupiah(d['remaining_debt'])} | Tempo: {format_date_display(d['due_date'])} | {d['status']}"
-                )
-            print("-" * 60)
-            print(f"Total Sisa Piutang: {format_rupiah(total)}")
-        pause()
+        print(
+            f"{'ID':<4} | {'Customer':<18} | {'Total Debt':<14} | "
+            f"{'Total Paid':<14} | {'Remaining Debt'}"
+        )
+        print("-" * 74)
+        grand_total = Decimal("0")
+        for r in rows:
+            sisa = Decimal(str(r["sisa_hutang"]))
+            grand_total += sisa
+            print(
+                f"{r['id_pelanggan']:<4} | {r['nama_pelanggan']:<18} | "
+                f"{format_rupiah(r['total_kasbon']):<14} | "
+                f"{format_rupiah(r['total_bayar']):<14} | "
+                f"{format_rupiah(sisa)}"
+            )
+        print("-" * 74)
+        print(f"Total Piutang Keseluruhan : {format_rupiah(grand_total)}")
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
