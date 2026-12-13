@@ -1,8 +1,8 @@
-from datetime import datetime
-from storage import (
-    load_data,
-    save_data,
-    generate_id,
+from datetime import date, datetime
+from decimal import Decimal
+from mysql.connector import Error
+from database import (
+    get_connection,
     format_rupiah,
     format_date_display,
     validate_date,
@@ -11,157 +11,236 @@ from storage import (
 from customers import view_customers
 
 
-def check_debt_status(debt: dict) -> str:
-    if debt["remaining_debt"] <= 0:
-        debt["remaining_debt"] = 0
-        debt["status"] = "Lunas"
+def check_debt_status(sisa_hutang: Decimal | float | int, tanggal_jatuh_tempo) -> str:
+    if Decimal(str(sisa_hutang)) <= 0:
         return "Lunas"
-
-    today = datetime.now().strftime("%Y-%m-%d")
-    if today > debt["due_date"]:
-        debt["status"] = "Terlambat"
+    if isinstance(tanggal_jatuh_tempo, str):
+        due_dt = datetime.strptime(tanggal_jatuh_tempo, "%Y-%m-%d").date()
+    elif isinstance(tanggal_jatuh_tempo, datetime):
+        due_dt = tanggal_jatuh_tempo.date()
     else:
-        debt["status"] = "Belum Lunas"
-    return debt["status"]
+        due_dt = tanggal_jatuh_tempo
+
+    if date.today() > due_dt:
+        return "Terlambat"
+    return "Belum Lunas"
 
 
-def sync_all_debt_statuses(data: dict) -> dict:
-    for debt in data["debts"]:
-        check_debt_status(debt)
-    save_data(data)
-    return data
+def check_debt_limit(id_pelanggan: int) -> bool:
+    """Mengembalikan True jika pelanggan tidak memiliki hutang yang terlambat."""
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute(
+        """
+        SELECT k.id_kasbon, k.tanggal_jatuh_tempo,
+               (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang
+        FROM kasbon k
+        LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+        WHERE k.id_pelanggan = %s
+        GROUP BY k.id_kasbon, k.jumlah_kasbon, k.tanggal_jatuh_tempo
+        """,
+        (id_pelanggan,),
+    )
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
 
-
-def check_debt_limit(data: dict, customer_id: int) -> bool:
-    """Mengembalikan True jika pelanggan memiliki hutang yang terlambat (dibatasi)."""
-    for debt in data["debts"]:
-        if debt["customer_id"] == customer_id:
-            status = check_debt_status(debt)
-            if status == "Terlambat":
-                return True
-    return False
+    for r in rows:
+        if check_debt_status(r["sisa_hutang"], r["tanggal_jatuh_tempo"]) == "Terlambat":
+            return False
+    return True
 
 
 def add_debt():
-    data = sync_all_debt_statuses(load_data())
+    print("\n--- ADD DEBT ---")
     view_customers()
-    if not data["customers"]:
-        return
-
     try:
-        cid = int(input("\nEnter Customer ID: ").strip())
+        id_pelanggan = int(input("\nEnter Customer ID       : ").strip())
     except ValueError:
         print("[ERROR] Menu selection is not valid.")
         return
 
-    customer = next((c for c in data["customers"] if c["customer_id"] == cid), None)
-    if not customer:
-        print("[ERROR] Customer not found.")
-        return
-
-    # FR-12: Pembatasan kasbon bagi pelanggan yang melewati jatuh tempo
-    if check_debt_limit(data, cid):
-        print("[ERROR] Customer has overdue debt.")
-        return
-
     try:
-        amount = int(input("Debt Amount (Rp) : ").strip())
-        if amount <= 0:
-            print("[ERROR] Amount must be greater than zero.")
-            return
-    except ValueError:
-        print("[ERROR] Invalid amount.")
-        return
-
-    due_date = input("Due Date (YYYY-MM-DD): ").strip()
-    if not validate_date(due_date):
-        print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
-        return
-
-    debt_id = generate_id(data["debts"], "debt_id")
-    new_debt = {
-        "debt_id": debt_id,
-        "customer_id": cid,
-        "total_debt": amount,
-        "paid_amount": 0,
-        "remaining_debt": amount,
-        "due_date": due_date,
-        "status": "Belum Lunas",
-    }
-    check_debt_status(new_debt)
-    data["debts"].append(new_debt)
-
-    if save_data(data):
-        print("[SUCCESS] Debt recorded successfully.")
-
-
-def view_debts():
-    data = sync_all_debt_statuses(load_data())
-    print("\n--- DEBT LIST ---")
-    if not data["debts"]:
-        print("Belum ada data kasbon.")
-        return
-
-    print(
-        f"{'ID':<4} | {'Customer':<15} | {'Total':<13} | {'Paid':<13} | {'Remaining':<13} | {'Due Date':<12} | {'Status':<12}"
-    )
-    print("-" * 95)
-    for debt in data["debts"]:
-        cust = next((c for c in data["customers"] if c["customer_id"] == debt["customer_id"]), None)
-        cname = cust["name"] if cust else "Unknown"
-        print(
-            f"{debt['debt_id']:<4} | {cname:<15} | {format_rupiah(debt['total_debt']):<13} | "
-            f"{format_rupiah(debt['paid_amount']):<13} | {format_rupiah(debt['remaining_debt']):<13} | "
-            f"{format_date_display(debt['due_date']):<12} | {debt['status']:<12}"
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id_pelanggan, nama_pelanggan FROM pelanggan WHERE id_pelanggan = %s",
+            (id_pelanggan,),
         )
+        customer = cursor.fetchone()
+        if not customer:
+            print("[ERROR] Customer not found.")
+            cursor.close()
+            conn.close()
+            return
+
+        if not check_debt_limit(id_pelanggan):
+            print("[ERROR] Customer has overdue debt.")
+            cursor.close()
+            conn.close()
+            return
+
+        try:
+            jumlah = Decimal(input("Debt Amount (Rp)        : ").strip())
+            if jumlah <= 0:
+                print("[ERROR] Debt amount must be greater than zero.")
+                cursor.close()
+                conn.close()
+                return
+        except Exception:
+            print("[ERROR] Invalid debt amount.")
+            cursor.close()
+            conn.close()
+            return
+
+        due_date_str = input("Due Date (YYYY-MM-DD)   : ").strip()
+        if not validate_date(due_date_str):
+            print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
+            cursor.close()
+            conn.close()
+            return
+
+        today_str = date.today().strftime("%Y-%m-%d")
+        cursor.execute(
+            """
+            INSERT INTO kasbon (id_pelanggan, tanggal_kasbon, jumlah_kasbon, tanggal_jatuh_tempo)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (id_pelanggan, today_str, jumlah, due_date_str),
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+        print("[SUCCESS] Debt recorded successfully.")
+    except Error as err:
+        print(f"[ERROR] Database error: {err}")
+
+
+def view_debts(id_pelanggan: int | None = None):
+    print("\n--- DEBT LIST ---")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        query = """
+            SELECT k.id_kasbon, p.nama_pelanggan, k.tanggal_kasbon,
+                   k.jumlah_kasbon, COALESCE(SUM(pb.jumlah_pembayaran), 0) AS total_bayar,
+                   (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang,
+                   k.tanggal_jatuh_tempo
+            FROM kasbon k
+            JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+            LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+        """
+        params = ()
+        if id_pelanggan is not None:
+            query += " WHERE k.id_pelanggan = %s"
+            params = (id_pelanggan,)
+
+        query += """
+            GROUP BY k.id_kasbon, p.nama_pelanggan, k.tanggal_kasbon,
+                     k.jumlah_kasbon, k.tanggal_jatuh_tempo
+            ORDER BY k.id_kasbon ASC
+        """
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+
+        if not rows:
+            print("Belum ada data kasbon.")
+            return
+
+        print(
+            f"{'ID':<4} | {'Customer':<15} | {'Total':<13} | {'Paid':<13} | "
+            f"{'Remaining':<13} | {'Due Date':<12} | {'Status'}"
+        )
+        print("-" * 92)
+        for r in rows:
+            status = check_debt_status(r["sisa_hutang"], r["tanggal_jatuh_tempo"])
+            print(
+                f"{r['id_kasbon']:<4} | {r['nama_pelanggan']:<15} | "
+                f"{format_rupiah(r['jumlah_kasbon']):<13} | {format_rupiah(r['total_bayar']):<13} | "
+                f"{format_rupiah(r['sisa_hutang']):<13} | {format_date_display(r['tanggal_jatuh_tempo']):<12} | {status}"
+            )
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
 
 
 def set_due_date():
-    data = sync_all_debt_statuses(load_data())
+    print("\n--- MANAGE DUE DATES ---")
     view_debts()
-    if not data["debts"]:
-        return
-
     try:
-        did = int(input("\nEnter Debt ID to update due date: ").strip())
+        id_kasbon = int(input("\nEnter Debt ID to update due date: ").strip())
     except ValueError:
         print("[ERROR] Menu selection is not valid.")
         return
 
-    debt = next((d for d in data["debts"] if d["debt_id"] == did), None)
-    if not debt:
-        print("[ERROR] Debt record not found.")
-        return
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("SELECT * FROM kasbon WHERE id_kasbon = %s", (id_kasbon,))
+        debt = cursor.fetchone()
+        if not debt:
+            print("[ERROR] Debt record not found.")
+            cursor.close()
+            conn.close()
+            return
 
-    new_due_date = input("Enter New Due Date (YYYY-MM-DD): ").strip()
-    if not validate_date(new_due_date):
-        print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
-        return
+        new_due = input("New Due Date (YYYY-MM-DD): ").strip()
+        if not validate_date(new_due):
+            print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
+            cursor.close()
+            conn.close()
+            return
 
-    debt["due_date"] = new_due_date
-    check_debt_status(debt)
-
-    if save_data(data):
+        cursor.execute(
+            "UPDATE kasbon SET tanggal_jatuh_tempo = %s WHERE id_kasbon = %s",
+            (new_due, id_kasbon),
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
         print("[SUCCESS] Due date updated successfully.")
+    except Error as err:
+        print(f"[ERROR] Database error: {err}")
 
 
-def view_customer_debt_detail(customer_id: int):
-    data = sync_all_debt_statuses(load_data())
-    customer_debts = [d for d in data["debts"] if d["customer_id"] == customer_id]
+def view_due_date(id_pelanggan: int):
+    print("\n--- MY DUE DATES ---")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT k.id_kasbon, k.jumlah_kasbon,
+                   (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang,
+                   k.tanggal_jatuh_tempo
+            FROM kasbon k
+            LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+            WHERE k.id_pelanggan = %s
+            GROUP BY k.id_kasbon, k.jumlah_kasbon, k.tanggal_jatuh_tempo
+            ORDER BY k.tanggal_jatuh_tempo ASC
+            """,
+            (id_pelanggan,),
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
 
-    print("\n--- MY DEBT DETAILS ---")
-    if not customer_debts:
-        print("Anda tidak memiliki catatan kasbon.")
-        return
+        if not rows:
+            print("Anda tidak memiliki catatan kasbon.")
+            return
 
-    for d in customer_debts:
-        print(f"Debt ID        : {d['debt_id']}")
-        print(f"Total Debt     : {format_rupiah(d['total_debt'])}")
-        print(f"Paid Amount    : {format_rupiah(d['paid_amount'])}")
-        print(f"Remaining Debt : {format_rupiah(d['remaining_debt'])}")
-        print(f"Due Date       : {format_date_display(d['due_date'])}")
-        print(f"Debt Status    : {d['status']}")
-        print("-" * 40)
+        print(f"{'Debt ID':<8} | {'Remaining Debt':<15} | {'Due Date':<12} | {'Status'}")
+        print("-" * 55)
+        for r in rows:
+            status = check_debt_status(r["sisa_hutang"], r["tanggal_jatuh_tempo"])
+            print(
+                f"{r['id_kasbon']:<8} | {format_rupiah(r['sisa_hutang']):<15} | "
+                f"{format_date_display(r['tanggal_jatuh_tempo']):<12} | {status}"
+            )
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
 
 
 def manage_debts():
