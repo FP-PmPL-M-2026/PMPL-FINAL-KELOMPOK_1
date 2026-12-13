@@ -1,91 +1,116 @@
-from datetime import datetime
-from storage import (
-    load_data,
-    save_data,
-    generate_id,
-    format_rupiah,
-    format_date_display,
-    pause,
-)
-from debts import view_debts, check_debt_status, sync_all_debt_statuses
+from datetime import date
+from decimal import Decimal
+from mysql.connector import Error
+from database import get_connection, format_rupiah, format_date_display, pause
+from debts import view_debts
 
 
-def calculate_remaining_debt(debt: dict, payment_amount: int) -> None:
-    debt["paid_amount"] += payment_amount
-    debt["remaining_debt"] = max(0, debt["total_debt"] - debt["paid_amount"])
-    check_debt_status(debt)
+def calculate_remaining_debt(id_kasbon: int) -> Decimal | None:
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute(
+        """
+        SELECT (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang
+        FROM kasbon k
+        LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+        WHERE k.id_kasbon = %s
+        GROUP BY k.id_kasbon, k.jumlah_kasbon
+        """,
+        (id_kasbon,),
+    )
+    row = cursor.fetchone()
+    cursor.close()
+    conn.close()
+    if not row:
+        return None
+    return Decimal(str(row["sisa_hutang"]))
 
 
-def record_payment():
-    data = sync_all_debt_statuses(load_data())
+def add_payment():
+    print("\n--- RECORD PAYMENT ---")
     view_debts()
-    if not data["debts"]:
-        return
-
     try:
-        did = int(input("\nEnter Debt ID to pay: ").strip())
+        id_kasbon = int(input("\nEnter Debt ID            : ").strip())
     except ValueError:
         print("[ERROR] Menu selection is not valid.")
         return
 
-    debt = next((d for d in data["debts"] if d["debt_id"] == did), None)
-    if not debt:
-        print("[ERROR] Debt record not found.")
-        return
-
-    if debt["remaining_debt"] <= 0:
-        print("[ERROR] This debt is already paid off.")
-        return
-
     try:
-        amount = int(input(f"Payment Amount (Max {format_rupiah(debt['remaining_debt'])}): ").strip())
-    except ValueError:
-        print("[ERROR] Invalid payment amount.")
-        return
+        sisa = calculate_remaining_debt(id_kasbon)
+        if sisa is None:
+            print("[ERROR] Debt record not found.")
+            return
 
-    if amount <= 0:
-        print("[ERROR] Payment amount must be greater than zero.")
-        return
+        if sisa <= 0:
+            print("[ERROR] This debt is already paid off.")
+            return
 
-    if amount > debt["remaining_debt"]:
-        print("[ERROR] Payment amount exceeds remaining debt.")
-        return
+        print(f"Remaining Debt           : {format_rupiah(sisa)}")
+        try:
+            jumlah_bayar = Decimal(input("Payment Amount (Rp)      : ").strip())
+        except Exception:
+            print("[ERROR] Invalid payment amount.")
+            return
 
-    calculate_remaining_debt(debt, amount)
+        if jumlah_bayar <= 0:
+            print("[ERROR] Payment amount must be greater than zero.")
+            return
 
-    payment_id = generate_id(data["payments"], "payment_id")
-    data["payments"].append({
-        "payment_id": payment_id,
-        "debt_id": did,
-        "amount": amount,
-        "payment_date": datetime.now().strftime("%Y-%m-%d"),
-    })
+        if jumlah_bayar > sisa:
+            print("[ERROR] Payment amount exceeds remaining debt.")
+            return
 
-    if save_data(data):
+        conn = get_connection()
+        cursor = conn.cursor()
+        today_str = date.today().strftime("%Y-%m-%d")
+        cursor.execute(
+            """
+            INSERT INTO pembayaran (id_kasbon, tanggal_pembayaran, jumlah_pembayaran)
+            VALUES (%s, %s, %s)
+            """,
+            (id_kasbon, today_str, jumlah_bayar),
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
         print("[SUCCESS] Payment recorded successfully.")
+    except Error as err:
+        print(f"[ERROR] Database error: {err}")
 
 
 def view_payments():
-    data = load_data()
-    print("\n--- PAYMENT HISTORY ---")
-    if not data["payments"]:
-        print("Belum ada riwayat pembayaran.")
-        return
+    print("\n--- PAYMENT LIST ---")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT pb.id_pembayaran, pb.id_kasbon, p.nama_pelanggan,
+                   pb.jumlah_pembayaran, pb.tanggal_pembayaran
+            FROM pembayaran pb
+            JOIN kasbon k ON pb.id_kasbon = k.id_kasbon
+            JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+            ORDER BY pb.id_pembayaran ASC
+            """
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
 
-    print(f"{'Pay ID':<7} | {'Debt ID':<8} | {'Customer':<18} | {'Amount':<14} | {'Date':<12}")
-    print("-" * 70)
-    for pay in data["payments"]:
-        debt = next((d for d in data["debts"] if d["debt_id"] == pay["debt_id"]), None)
-        cust = (
-            next((c for c in data["customers"] if c["customer_id"] == debt["customer_id"]), None)
-            if debt
-            else None
-        )
-        cname = cust["name"] if cust else "Unknown"
-        print(
-            f"{pay['payment_id']:<7} | {pay['debt_id']:<8} | {cname:<18} | "
-            f"{format_rupiah(pay['amount']):<14} | {format_date_display(pay['payment_date']):<12}"
-        )
+        if not rows:
+            print("Belum ada data pembayaran.")
+            return
+
+        print(f"{'Pay ID':<7} | {'Debt ID':<8} | {'Customer':<18} | {'Amount':<15} | {'Date'}")
+        print("-" * 68)
+        for r in rows:
+            print(
+                f"{r['id_pembayaran']:<7} | {r['id_kasbon']:<8} | "
+                f"{r['nama_pelanggan']:<18} | {format_rupiah(r['jumlah_pembayaran']):<15} | "
+                f"{format_date_display(r['tanggal_pembayaran'])}"
+            )
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
 
 
 def manage_payments():
@@ -100,7 +125,7 @@ def manage_payments():
         choice = input("Select Menu: ").strip()
 
         if choice == "1":
-            record_payment()
+            add_payment()
             pause()
         elif choice == "2":
             view_payments()
