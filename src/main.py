@@ -1,23 +1,24 @@
-from storage import load_data, format_rupiah, pause
+from database import init_database, pause
 from login import login, logout
 from customers import manage_customers
-from debts import manage_debts, set_due_date, view_customer_debt_detail
+from debts import manage_debts, set_due_date, view_debts, view_due_date
 from payments import manage_payments
-from extensions import manage_extension, request_extension, view_customer_extensions
-from reports import get_admin_summary, get_customer_summary, show_history, generate_report
+from extensions import request_extension, view_extension_status, manage_extension
+from reports import (
+    show_admin_dashboard_summary,
+    show_customer_dashboard_summary,
+    show_history,
+    generate_report,
+)
 
 
 def admin_menu():
     while True:
-        summary = get_admin_summary()
         print("\n========================================")
         print("             ADMIN DASHBOARD")
-        print("========================================")
-        print(f"Total Customers       : {summary['total_customers']}")
-        print(f"Total Receivables     : {format_rupiah(summary['total_receivables'])}")
-        print(f"Unpaid Debts          : {summary['unpaid_debts']}")
-        print(f"Overdue Customers     : {summary['overdue_customers']}")
-        print("----------------------------------------")
+        print("========================================\n")
+        show_admin_dashboard_summary()
+        print("\n----------------------------------------")
         print("1. Manage Customers")
         print("2. Manage Debts")
         print("3. Manage Payments")
@@ -45,6 +46,7 @@ def admin_menu():
             pause()
         elif choice == "7":
             generate_report()
+            pause()
         elif choice == "0":
             logout()
             break
@@ -53,19 +55,15 @@ def admin_menu():
 
 
 def customer_menu(user: dict):
-    customer_id = user["customer_id"]
+    id_pelanggan = user["id_pelanggan"]
+    nama_pelanggan = user["nama_pelanggan"] or user["username"]
+
     while True:
-        summary = get_customer_summary(customer_id)
         print("\n========================================")
         print("           CUSTOMER DASHBOARD")
-        print("========================================")
-        print(f"Welcome, {summary['name']}!\n")
-        print(f"Total Debt       : {format_rupiah(summary['total_debt'])}")
-        print(f"Paid Amount      : {format_rupiah(summary['paid_amount'])}")
-        print(f"Remaining Debt   : {format_rupiah(summary['remaining_debt'])}")
-        print(f"Due Date         : {summary['due_date']}")
-        print(f"Debt Status      : {summary['status']}")
-        print("----------------------------------------")
+        print("========================================\n")
+        show_customer_dashboard_summary(id_pelanggan, nama_pelanggan)
+        print("\n----------------------------------------")
         print("1. View My Debt")
         print("2. View Due Date")
         print("3. View Transaction History")
@@ -75,17 +73,20 @@ def customer_menu(user: dict):
         print("----------------------------------------")
         choice = input("Select Menu: ").strip()
 
-        if choice in ("1", "2"):
-            view_customer_debt_detail(customer_id)
+        if choice == "1":
+            view_debts(id_pelanggan=id_pelanggan)
+            pause()
+        elif choice == "2":
+            view_due_date(id_pelanggan)
             pause()
         elif choice == "3":
-            show_history(customer_id)
+            show_history(id_pelanggan=id_pelanggan)
             pause()
         elif choice == "4":
-            request_extension(customer_id)
+            request_extension(id_pelanggan)
             pause()
         elif choice == "5":
-            view_customer_extensions(customer_id)
+            view_extension_status(id_pelanggan)
             pause()
         elif choice == "0":
             logout()
@@ -95,23 +96,23 @@ def customer_menu(user: dict):
 
 
 def main_menu():
-    load_data()  # Pastikan src/data/bongus.json dan akun default admin tersedia
+    init_database()
     while True:
         print("\n========================================")
         print("       BONGUS - BAGUS JAYA")
         print("       CASH MANAGEMENT SYSTEM")
-        print("========================================")
+        print("========================================\n")
         print("1. Login")
-        print("0. Exit")
+        print("0. Exit\n")
         print("========================================")
         choice = input("Select Menu: ").strip()
 
         if choice == "1":
             user = login()
             if user:
-                if user["role"] == "admin":
+                if user["role"] == "Admin":
                     admin_menu()
-                elif user["role"] == "customer":
+                elif user["role"] == "Pelanggan":
                     customer_menu(user)
         elif choice == "0":
             print("Terima kasih telah menggunakan BONGUS.")
