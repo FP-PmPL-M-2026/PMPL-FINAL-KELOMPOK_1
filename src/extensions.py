@@ -1,137 +1,240 @@
-from storage import (
-    load_data,
-    save_data,
-    generate_id,
-    format_date_display,
-    validate_date,
-    pause,
-)
-from debts import check_debt_status, sync_all_debt_statuses
+from datetime import date, datetime
+from mysql.connector import Error
+from database import get_connection, format_rupiah, format_date_display, validate_date, pause
+from debts import check_debt_status
 
 
-def request_extension(customer_id: int):
-    data = sync_all_debt_statuses(load_data())
-    active_debts = [
-        d for d in data["debts"] if d["customer_id"] == customer_id and d["remaining_debt"] > 0
-    ]
-
-    if not active_debts:
-        print("[ERROR] Debt record not found.")
-        return
-
+def request_extension(id_pelanggan: int):
     print("\n--- REQUEST DUE DATE EXTENSION ---")
-    for d in active_debts:
-        print(
-            f"Debt ID: {d['debt_id']} | Current Due Date: {format_date_display(d['due_date'])} | Status: {d['status']}"
-        )
-
     try:
-        did = int(input("\nEnter Debt ID: ").strip())
-    except ValueError:
-        print("[ERROR] Menu selection is not valid.")
-        return
-
-    debt = next((d for d in active_debts if d["debt_id"] == did), None)
-    if not debt:
-        print("[ERROR] Debt record not found.")
-        return
-
-    new_due_date = input("Requested Due Date (YYYY-MM-DD): ").strip()
-    if not validate_date(new_due_date):
-        print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
-        return
-
-    reason = input("Reason: ").strip()
-    if not reason:
-        print("[ERROR] Reason cannot be empty.")
-        return
-
-    ext_id = generate_id(data["extensions"], "extension_id")
-    data["extensions"].append({
-        "extension_id": ext_id,
-        "debt_id": did,
-        "customer_id": customer_id,
-        "reason": reason,
-        "requested_due_date": new_due_date,
-        "status": "Menunggu Persetujuan",
-    })
-
-    if save_data(data):
-        print("[SUCCESS] Extension request submitted.")
-
-
-def view_customer_extensions(customer_id: int):
-    data = load_data()
-    exts = [e for e in data["extensions"] if e["customer_id"] == customer_id]
-    print("\n--- MY EXTENSION REQUESTS ---")
-    if not exts:
-        print("Belum ada pengajuan perpanjangan.")
-        return
-
-    for e in exts:
-        print(
-            f"ID: {e['extension_id']} | Debt ID: {e['debt_id']} | "
-            f"New Due Date: {format_date_display(e['requested_due_date'])} | "
-            f"Reason: {e['reason']} | Status: {e['status']}"
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT k.id_kasbon, k.jumlah_kasbon,
+                   (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang,
+                   k.tanggal_jatuh_tempo
+            FROM kasbon k
+            LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+            WHERE k.id_pelanggan = %s
+            GROUP BY k.id_kasbon, k.jumlah_kasbon, k.tanggal_jatuh_tempo
+            HAVING sisa_hutang > 0
+            ORDER BY k.id_kasbon ASC
+            """,
+            (id_pelanggan,),
         )
+        unpaid_debts = cursor.fetchall()
+
+        if not unpaid_debts:
+            print("Anda tidak memiliki hutang aktif yang dapat diajukan perpanjangan.")
+            cursor.close()
+            conn.close()
+            return
+
+        print(f"{'Debt ID':<8} | {'Remaining Debt':<15} | {'Current Due Date':<16} | {'Status'}")
+        print("-" * 60)
+        for d in unpaid_debts:
+            st = check_debt_status(d["sisa_hutang"], d["tanggal_jatuh_tempo"])
+            print(
+                f"{d['id_kasbon']:<8} | {format_rupiah(d['sisa_hutang']):<15} | "
+                f"{format_date_display(d['tanggal_jatuh_tempo']):<16} | {st}"
+            )
+
+        try:
+            id_kasbon = int(input("\nEnter Debt ID              : ").strip())
+        except ValueError:
+            print("[ERROR] Menu selection is not valid.")
+            cursor.close()
+            conn.close()
+            return
+
+        selected = next((d for d in unpaid_debts if d["id_kasbon"] == id_kasbon), None)
+        if not selected:
+            print("[ERROR] Debt record not found.")
+            cursor.close()
+            conn.close()
+            return
+
+        new_due_str = input("Requested Due Date (YYYY-MM-DD): ").strip()
+        if not validate_date(new_due_str):
+            print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
+            cursor.close()
+            conn.close()
+            return
+
+        new_due_dt = datetime.strptime(new_due_str, "%Y-%m-%d").date()
+        curr_due = selected["tanggal_jatuh_tempo"]
+        if isinstance(curr_due, str):
+            curr_due = datetime.strptime(curr_due, "%Y-%m-%d").date()
+
+        if new_due_dt <= curr_due:
+            print("[ERROR] Requested due date must be after current due date.")
+            cursor.close()
+            conn.close()
+            return
+
+        alasan = input("Reason for Extension       : ").strip()
+        if not alasan:
+            print("[ERROR] Reason is required.")
+            cursor.close()
+            conn.close()
+            return
+
+        today_str = date.today().strftime("%Y-%m-%d")
+        cursor.execute(
+            """
+            INSERT INTO pengajuan_perpanjangan
+                (id_kasbon, tanggal_pengajuan, tanggal_perpanjangan, alasan, status_pengajuan)
+            VALUES (%s, %s, %s, %s, 'Menunggu')
+            """,
+            (id_kasbon, today_str, new_due_str, alasan),
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+        print("[SUCCESS] Extension request submitted.")
+    except Error as err:
+        print(f"[ERROR] Database error: {err}")
+
+
+def view_extension_status(id_pelanggan: int):
+    print("\n--- MY EXTENSION REQUESTS ---")
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT pp.id_pengajuan, pp.id_kasbon, pp.tanggal_pengajuan,
+                   pp.tanggal_perpanjangan, pp.alasan, pp.status_pengajuan
+            FROM pengajuan_perpanjangan pp
+            JOIN kasbon k ON pp.id_kasbon = k.id_kasbon
+            WHERE k.id_pelanggan = %s
+            ORDER BY pp.id_pengajuan ASC
+            """,
+            (id_pelanggan,),
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+
+        if not rows:
+            print("Belum ada riwayat pengajuan perpanjangan.")
+            return
+
+        print(f"{'ID':<4} | {'Debt ID':<8} | {'Requested Due':<14} | {'Status':<11} | {'Reason'}")
+        print("-" * 72)
+        for r in rows:
+            print(
+                f"{r['id_pengajuan']:<4} | {r['id_kasbon']:<8} | "
+                f"{format_date_display(r['tanggal_perpanjangan']):<14} | "
+                f"{r['status_pengajuan']:<11} | {r['alasan']}"
+            )
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
 
 
 def view_all_extensions():
-    data = load_data()
     print("\n--- EXTENSION REQUESTS ---")
-    if not data["extensions"]:
-        print("Belum ada pengajuan perpanjangan.")
-        return
-
-    for e in data["extensions"]:
-        cust = next((c for c in data["customers"] if c["customer_id"] == e["customer_id"]), None)
-        cname = cust["name"] if cust else "Unknown"
-        print(
-            f"Ext ID: {e['extension_id']} | Customer: {cname} | Debt ID: {e['debt_id']} | "
-            f"Requested Date: {format_date_display(e['requested_due_date'])} | "
-            f"Reason: {e['reason']} | Status: {e['status']}"
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """
+            SELECT pp.id_pengajuan, pp.id_kasbon, p.nama_pelanggan,
+                   k.tanggal_jatuh_tempo AS due_lama,
+                   pp.tanggal_perpanjangan AS due_baru,
+                   pp.alasan, pp.status_pengajuan
+            FROM pengajuan_perpanjangan pp
+            JOIN kasbon k ON pp.id_kasbon = k.id_kasbon
+            JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+            ORDER BY pp.id_pengajuan ASC
+            """
         )
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+
+        if not rows:
+            print("Belum ada pengajuan perpanjangan.")
+            return
+
+        print(
+            f"{'ID':<4} | {'Customer':<15} | {'Debt':<5} | {'Old Due':<12} | "
+            f"{'New Due':<12} | {'Status':<10} | {'Reason'}"
+        )
+        print("-" * 86)
+        for r in rows:
+            print(
+                f"{r['id_pengajuan']:<4} | {r['nama_pelanggan']:<15} | {r['id_kasbon']:<5} | "
+                f"{format_date_display(r['due_lama']):<12} | {format_date_display(r['due_baru']):<12} | "
+                f"{r['status_pengajuan']:<10} | {r['alasan']}"
+            )
+    except Error:
+        print("[ERROR] Data file could not be accessed.")
 
 
 def process_extension(approve: bool):
-    data = load_data()
     view_all_extensions()
-    if not data["extensions"]:
-        return
-
     try:
-        eid = int(input("\nEnter Extension ID: ").strip())
+        id_pengajuan = int(input("\nEnter Extension ID: ").strip())
     except ValueError:
         print("[ERROR] Menu selection is not valid.")
         return
 
-    ext = next((e for e in data["extensions"] if e["extension_id"] == eid), None)
-    if not ext:
-        print("[ERROR] Extension request not found.")
-        return
+    conn = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT * FROM pengajuan_perpanjangan WHERE id_pengajuan = %s",
+            (id_pengajuan,),
+        )
+        req = cursor.fetchone()
+        if not req:
+            print("[ERROR] Extension request not found.")
+            cursor.close()
+            conn.close()
+            return
 
-    if ext["status"] != "Menunggu Persetujuan":
-        print("[ERROR] This request has already been processed.")
-        return
+        if req["status_pengajuan"] != "Menunggu":
+            print(f"[ERROR] Request already processed ({req['status_pengajuan']}).")
+            cursor.close()
+            conn.close()
+            return
 
-    if approve:
-        ext["status"] = "Disetujui"
-        debt = next((d for d in data["debts"] if d["debt_id"] == ext["debt_id"]), None)
-        if debt:
-            debt["due_date"] = ext["requested_due_date"]
-            check_debt_status(debt)
-        if save_data(data):
+        if approve:
+            cursor.execute(
+                "UPDATE pengajuan_perpanjangan SET status_pengajuan = 'Disetujui' WHERE id_pengajuan = %s",
+                (id_pengajuan,),
+            )
+            cursor.execute(
+                "UPDATE kasbon SET tanggal_jatuh_tempo = %s WHERE id_kasbon = %s",
+                (req["tanggal_perpanjangan"], req["id_kasbon"]),
+            )
+            conn.commit()
             print("[SUCCESS] Extension request approved.")
-    else:
-        ext["status"] = "Ditolak"
-        if save_data(data):
+        else:
+            cursor.execute(
+                "UPDATE pengajuan_perpanjangan SET status_pengajuan = 'Ditolak' WHERE id_pengajuan = %s",
+                (id_pengajuan,),
+            )
+            conn.commit()
             print("[SUCCESS] Extension request rejected.")
+
+        cursor.close()
+    except Error as err:
+        if conn:
+            conn.rollback()
+        print(f"[ERROR] Database error: {err}")
+    finally:
+        if conn and conn.is_connected():
+            conn.close()
 
 
 def manage_extension():
     while True:
         print("\n========================================")
-        print("       MANAGE EXTENSION REQUESTS")
+        print("           MANAGE EXTENSIONS")
         print("========================================")
         print("1. View Extension Requests")
         print("2. Approve Extension")
