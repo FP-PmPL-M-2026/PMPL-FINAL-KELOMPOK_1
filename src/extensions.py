@@ -55,6 +55,18 @@ def request_extension(id_pelanggan: int):
             conn.close()
             return
 
+        cursor.execute(
+            "SELECT COUNT(*) AS jumlah FROM pengajuan_perpanjangan "
+            "WHERE id_kasbon = %s AND status_pengajuan = 'Menunggu'",
+            (id_kasbon,),
+        )
+        
+        if cursor.fetchone()["jumlah"] > 0:
+            print("[ERROR] A previous extension request is still pending.")
+            cursor.close()
+            conn.close()
+            return
+
         new_due_str = input("Requested Due Date (YYYY-MM-DD): ").strip()
         if not validate_date(new_due_str):
             print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
