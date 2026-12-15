@@ -19,6 +19,11 @@ def login() -> dict | None:
 
     username = input("Username : ").strip()
     password = input("Password : ").strip()
+
+    if not username or not password:
+        print("[ERROR] Field cannot be blank.")
+        return None
+    
     hashed = hash_password(password)
 
     try:
