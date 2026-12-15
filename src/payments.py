@@ -46,8 +46,11 @@ def add_payment():
             return
 
         print(f"Remaining Debt           : {format_rupiah(sisa)}")
+        
         try:
             jumlah_bayar = Decimal(input("Payment Amount (Rp)      : ").strip())
+            if not jumlah_bayar.is_finite():
+                raise ValueError
         except Exception:
             print("[ERROR] Invalid payment amount.")
             return
