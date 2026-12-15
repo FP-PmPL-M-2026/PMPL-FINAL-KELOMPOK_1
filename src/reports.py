@@ -158,54 +158,70 @@ def show_history(id_pelanggan: int | None = None):
         print("[ERROR] Data file could not be accessed.")
 
 
-def generate_report():
-    print("\n========================================")
-    print("             DEBT REPORTS")
-    print("========================================")
+def show_debts_by_status(status_filter: str | None = None):
     try:
         conn = get_connection()
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             """
-            SELECT p.id_pelanggan, p.nama_pelanggan, p.nomor_hp,
-                   COALESCE(SUM(k.jumlah_kasbon), 0) AS total_kasbon,
-                   COALESCE(SUM(pb_sum.total_bayar), 0) AS total_bayar,
-                   (COALESCE(SUM(k.jumlah_kasbon), 0) - COALESCE(SUM(pb_sum.total_bayar), 0)) AS sisa_hutang
-            FROM pelanggan p
-            LEFT JOIN kasbon k ON p.id_pelanggan = k.id_pelanggan
-            LEFT JOIN (
-                SELECT id_kasbon, SUM(jumlah_pembayaran) AS total_bayar
-                FROM pembayaran
-                GROUP BY id_kasbon
-            ) pb_sum ON k.id_kasbon = pb_sum.id_kasbon
-            GROUP BY p.id_pelanggan, p.nama_pelanggan, p.nomor_hp
-            ORDER BY sisa_hutang DESC, p.id_pelanggan ASC
+            SELECT k.id_kasbon, p.nama_pelanggan, k.tanggal_jatuh_tempo,
+                   (k.jumlah_kasbon - COALESCE(SUM(pb.jumlah_pembayaran), 0)) AS sisa_hutang
+            FROM kasbon k
+            JOIN pelanggan p ON k.id_pelanggan = p.id_pelanggan
+            LEFT JOIN pembayaran pb ON k.id_kasbon = pb.id_kasbon
+            GROUP BY k.id_kasbon, p.nama_pelanggan, k.jumlah_kasbon, k.tanggal_jatuh_tempo
+            ORDER BY k.id_kasbon ASC
             """
         )
         rows = cursor.fetchall()
         cursor.close()
         conn.close()
 
+        rows = [
+            {**r, "status": check_debt_status(r["sisa_hutang"], r["tanggal_jatuh_tempo"])}
+            for r in rows
+        ]
+        if status_filter:
+            rows = [r for r in rows if r["status"] == status_filter]
         if not rows:
-            print("Belum ada data pelanggan untuk dilaporkan.")
+            print("Data tidak ditemukan.")
             return
 
-        print(
-            f"{'ID':<4} | {'Customer':<18} | {'Total Debt':<14} | "
-            f"{'Total Paid':<14} | {'Remaining Debt'}"
-        )
-        print("-" * 74)
-        grand_total = Decimal("0")
+        print(f"{'ID':<4} | {'Customer':<18} | {'Remaining Debt':<14} | {'Due Date':<12} | {'Status'}")
+        print("-" * 68)
         for r in rows:
-            sisa = Decimal(str(r["sisa_hutang"]))
-            grand_total += sisa
             print(
-                f"{r['id_pelanggan']:<4} | {r['nama_pelanggan']:<18} | "
-                f"{format_rupiah(r['total_kasbon']):<14} | "
-                f"{format_rupiah(r['total_bayar']):<14} | "
-                f"{format_rupiah(sisa)}"
+                f"{r['id_kasbon']:<4} | {r['nama_pelanggan']:<18} | "
+                f"{format_rupiah(r['sisa_hutang']):<14} | "
+                f"{format_date_display(r['tanggal_jatuh_tempo']):<12} | {r['status']}"
             )
-        print("-" * 74)
-        print(f"Total Piutang Keseluruhan : {format_rupiah(grand_total)}")
     except Error:
         print("[ERROR] Data file could not be accessed.")
+
+
+def generate_report():
+    print("\n========================================")
+    print("             DEBT REPORTS")
+    print("========================================")
+
+    statuses = {"1": "Lunas", "2": "Belum Lunas", "3": "Terlambat"}
+
+    print("\nSelect which debts to display by status:")
+    print("----------------------------------------")
+    print("1. Lunas")
+    print("2. Belum Lunas")
+    print("3. Terlambat")
+    print("4. Semua")
+    print("0. Back")
+    print("----------------------------------------")
+    choice = input("Select Filter: ").strip()
+
+    if choice == "0":
+        return
+    if choice == "4":
+        show_debts_by_status()
+        return
+    if choice in statuses:
+        show_debts_by_status(statuses[choice])
+        return
+    print("[ERROR] Menu selection is not valid.")
