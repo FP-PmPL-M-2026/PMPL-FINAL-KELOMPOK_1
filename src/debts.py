@@ -186,9 +186,26 @@ def set_due_date():
             conn.close()
             return
 
+        cursor.execute(
+            "SELECT COALESCE(SUM(jumlah_pembayaran), 0) AS total_bayar FROM pembayaran WHERE id_kasbon = %s",
+            (id_kasbon,),
+        )
+
+        if cursor.fetchone()["total_bayar"] >= debt["jumlah_kasbon"]:
+            print("[ERROR] This debt is already paid off.")
+            cursor.close()
+            conn.close()
+            return
+
         new_due = input("New Due Date (YYYY-MM-DD): ").strip()
         if not validate_date(new_due):
             print("[ERROR] Invalid date format. Use YYYY-MM-DD.")
+            cursor.close()
+            conn.close()
+            return
+
+        if datetime.strptime(new_due, "%Y-%m-%d").date() < date.today():
+            print("[ERROR] Due date cannot be before today.")
             cursor.close()
             conn.close()
             return
