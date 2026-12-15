@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from mysql.connector import Error
 from database import get_connection, format_rupiah, format_date_display
-from debts import check_debt_status
+from debts import check_debt_status, print_debt_table
 
 
 def show_admin_dashboard_summary():
@@ -159,22 +159,6 @@ def show_history(id_pelanggan: int | None = None):
         print("[ERROR] Data file could not be accessed.")
 
 
-def get_days_info(status: str, tanggal_jatuh_tempo) -> str:
-    if status == "Lunas":
-        return "-"
-    due = tanggal_jatuh_tempo
-    if isinstance(due, str):
-        due = datetime.strptime(due, "%Y-%m-%d").date()
-    elif isinstance(due, datetime):
-        due = due.date()
-    diff = (due - date.today()).days
-    if diff < 0:
-        return f"{-diff} day{'s' if diff != -1 else ''} late"
-    if diff == 0:
-        return "Due today"
-    return f"{diff} day{'s' if diff != 1 else ''} left"
-
-
 def show_debts_by_status(status_filter: str | None = None):
     title = status_filter.upper() if status_filter else "SEMUA"
     print(f"\n--- DEBT REPORT: {title} ---")
@@ -209,32 +193,17 @@ def show_debts_by_status(status_filter: str | None = None):
             print("Data tidak ditemukan.")
             return
 
-        header = (
-            f"{'ID':<4} | {'Customer':<15} | {'Debt Date':<12} | {'Total':<13} | "
-            f"{'Paid':<13} | {'Remaining':<13} | {'Due Date':<12} | {'Days':<13} | {'Status'}"
-        )
-        line = "-" * (len(header) + 3)
-        print(header)
-        print(line)
-        for r in rows:
-            print(
-                f"{r['id_kasbon']:<4} | {r['nama_pelanggan']:<15} | "
-                f"{format_date_display(r['tanggal_kasbon']):<12} | "
-                f"{format_rupiah(r['jumlah_kasbon']):<13} | {format_rupiah(r['total_bayar']):<13} | "
-                f"{format_rupiah(r['sisa_hutang']):<13} | "
-                f"{format_date_display(r['tanggal_jatuh_tempo']):<12} | "
-                f"{get_days_info(r['status'], r['tanggal_jatuh_tempo']):<13} | {r['status']}"
-            )
+        print_debt_table(rows)
 
-        total_debt = sum(Decimal(str(r["jumlah_kasbon"])) for r in rows)
-        total_paid = sum(Decimal(str(r["total_bayar"])) for r in rows)
-        total_remaining = sum(Decimal(str(r["sisa_hutang"])) for r in rows)
-        print(line)
-        print(
-            f"{'':<4} | {f'TOTAL ({len(rows)})':<15} | {'':<12} | "
-            f"{format_rupiah(total_debt):<13} | {format_rupiah(total_paid):<13} | "
-            f"{format_rupiah(total_remaining):<13} |"
-        )
+        if not status_filter:
+            counts = {
+                st: sum(1 for r in rows if r["status"] == st)
+                for st in ("Lunas", "Belum Lunas", "Terlambat")
+            }
+            print(
+                f"Summary: Lunas {counts['Lunas']} | "
+                f"Belum Lunas {counts['Belum Lunas']} | Terlambat {counts['Terlambat']}"
+            )
     except Error:
         print("[ERROR] Data file could not be accessed.")
 
